@@ -145,6 +145,15 @@
 
         .hint { margin: 6px 0 0; color: var(--muted); font-size: .8125rem; }
 
+        .field-label {
+            display: block;
+            margin: 12px 0 6px;
+            font-size: .9375rem;
+            font-weight: 500;
+        }
+
+        .optional { color: var(--muted); font-weight: 400; }
+
         kbd {
             padding: 0 4px;
             border: 1px solid var(--border);
@@ -202,8 +211,11 @@
                     <button id="clear" type="button">Clear</button>
                 </div>
                 <textarea id="data" rows="10" spellcheck="false" placeholder="Paste label data here, or load a template above."></textarea>
+                <label class="field-label" for="job">Job name <span class="optional">(optional)</span></label>
+                <input id="job" type="text" maxlength="100" placeholder="Test page" autocomplete="off" aria-describedby="job-hint">
+                <p id="job-hint" class="hint">Names the job in the Windows print queue, for example &ldquo;RAW Print 1.3 - <span id="job-preview">Test page</span>&rdquo;. Needs RAW Print 1.3 or later; older versions ignore it.</p>
                 <button id="send" type="button" class="primary" disabled>Send to printer</button>
-                <p class="hint">Tip: press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> in the data box to send.</p>
+                <p class="hint">Tip: press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> in the data box, or <kbd>Enter</kbd> in the job name box, to send.</p>
                 <p id="send-status" class="status" role="status" aria-live="polite"></p>
             </li>
         </ol>
@@ -219,7 +231,8 @@
                 address: 'rawprint.address',
                 printer: 'rawprint.printer',
                 data: 'rawprint.data',
-                language: 'rawprint.language'
+                language: 'rawprint.language',
+                job: 'rawprint.job'
             };
 
             var LANGUAGES = window.RAW_PRINT_LANGUAGES || [];
@@ -234,7 +247,9 @@
                 data: document.getElementById('data'),
                 clear: document.getElementById('clear'),
                 send: document.getElementById('send'),
-                sendStatus: document.getElementById('send-status')
+                sendStatus: document.getElementById('send-status'),
+                job: document.getElementById('job'),
+                jobPreview: document.getElementById('job-preview')
             };
 
             var loadingPrinters = false;
@@ -375,11 +390,23 @@
 
             // ---------- send ----------
 
+            var DEFAULT_JOB_NAME = 'Test page';
+
+            // The job name typed in, or the default when the box is blank.
+            function jobName() {
+                return els.job.value.trim() || DEFAULT_JOB_NAME;
+            }
+
+            function updateJobPreview() {
+                els.jobPreview.textContent = jobName();
+            }
+
             async function send() {
                 if (els.send.disabled) return;
 
                 var printer = els.printer.value;
                 var data = els.data.value;
+                var job = jobName();
 
                 if (data.length === 0) {
                     setStatus(els.sendStatus, 'Enter some RAW data to send.', 'error');
@@ -394,11 +421,11 @@
                 try {
                     await callService({
                         method: 'POST',
-                        body: JSON.stringify({ printer: printer, data: data, job: 'Test page' })
+                        body: JSON.stringify({ printer: printer, data: data, job: job })
                     });
                     var time = new Date().toLocaleTimeString();
                     setStatus(els.sendStatus,
-                        'Sent ' + data.length + ' characters to ' + printer + ' at ' + time + '.', 'ok');
+                        'Sent \u201c' + job + '\u201d (' + data.length + ' characters) to ' + printer + ' at ' + time + '.', 'ok');
                 } catch (error) {
                     console.error(error);
                     setStatus(els.sendStatus, 'Not sent: ' + describeError(error), 'error');
@@ -502,6 +529,18 @@
                 updateSendState();
             });
 
+            els.job.addEventListener('input', function () {
+                store(STORE.job, els.job.value);
+                updateJobPreview();
+            });
+
+            els.job.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    send();
+                }
+            });
+
             els.data.addEventListener('input', function () {
                 store(STORE.data, els.data.value);
             });
@@ -540,6 +579,10 @@
 
             var savedData = recall(STORE.data);
             if (savedData !== null) els.data.value = savedData;
+
+            var savedJob = recall(STORE.job);
+            if (savedJob !== null) els.job.value = savedJob;
+            updateJobPreview();
 
             populateLanguages();
             populateTemplates();
