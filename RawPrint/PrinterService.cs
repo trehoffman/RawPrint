@@ -1,4 +1,5 @@
 ﻿using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -8,7 +9,6 @@ using System.Diagnostics;
 using System.Dynamic;
 using System.IO;
 using System.Linq;
-using System.Management;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -47,83 +47,137 @@ namespace RawPrint
             OnStart(null);
         }
 
-        public static string SendResponse(HttpListenerRequest request)
+        private const int ERROR_INVALID_PRINTER_NAME = 1801;
+
+        private const string POST_BODY_EXAMPLE = "{\"printer\": \"printer1\", \"data\": \"rawdata\"}";
+
+        private const int MAX_JOB_NAME_LENGTH = 100;
+
+        // GET  /                              -> 200 list of printers
+        // GET  /?printer=..&data=..[&job=..]  -> 200 { printer, data } once sent
+        // POST / { "printer", "data"[, "job"] } -> 200 { printer, data } once sent
+        // job is optional: it names the print-queue entry "RAW Print 1.3 - <job>".
+        // Errors answer { "error": "..." } with 400 (bad request), 404 (no such printer),
+        // 405 (method not allowed) or 500 (the printer or Windows failed).
+        public static ApiResponse SendResponse(HttpListenerRequest request)
+        {
+            string printerName = null;
+            string printData = null;
+            string jobName = null;
+
+            if (request.HttpMethod == "GET")
+            {
+                foreach (string key in request.QueryString.AllKeys)
+                {
+                    if (key == null) continue;
+                    var values = request.QueryString.GetValues(key);
+                    var value = values == null || values.Length == 0 ? "" : values[values.Length - 1];
+                    if (key == "p" || key == "printer")
+                    {
+                        printerName = value;
+                    }
+                    else if (key == "d" || key == "data")
+                    {
+                        printData = value;
+                    }
+                    else if (key == "job")
+                    {
+                        jobName = value;
+                    }
+                }
+
+                // No print parameters: list the printers.
+                if (printerName == null && printData == null)
+                {
+                    return GetPrinters();
+                }
+            }
+            else if (request.HttpMethod == "POST")
+            {
+                string json;
+                // JSON is UTF-8; ContentEncoding would fall back to the ANSI code page without a charset.
+                using (var reader = new StreamReader(request.InputStream, Encoding.UTF8))
+                {
+                    json = reader.ReadToEnd();
+                }
+
+                JObject body;
+                try
+                {
+                    body = JToken.Parse(json) as JObject;
+                }
+                catch (JsonException)
+                {
+                    body = null;
+                }
+                if (body == null)
+                {
+                    return ApiResponse.Error(400, "REQUEST BODY MUST BE A JSON OBJECT, FOR EXAMPLE " + POST_BODY_EXAMPLE);
+                }
+
+                try
+                {
+                    printerName = (string)body["printer"];
+                    printData = (string)body["data"];
+                    jobName = (string)body["job"];
+                }
+                catch (ArgumentException)
+                {
+                    return ApiResponse.Error(400, "\"printer\", \"data\" AND \"job\" MUST BE STRINGS, FOR EXAMPLE " + POST_BODY_EXAMPLE);
+                }
+            }
+            else
+            {
+                return ApiResponse.Error(405, "METHOD NOT ALLOWED: USE GET OR POST");
+            }
+
+            if (string.IsNullOrEmpty(printerName))
+            {
+                return ApiResponse.Error(400, "NO PRINTER PROVIDED");
+            }
+            if (string.IsNullOrEmpty(printData))
+            {
+                return ApiResponse.Error(400, "NO PRINT DATA PROVIDED");
+            }
+
+            int win32Error;
+            if (!RawPrinterHelper.SendStringToPrinter(printerName, printData, DocumentName(jobName), out win32Error))
+            {
+                var reason = win32Error == 0 ? "" : ": " + new Win32Exception(win32Error).Message;
+                if (win32Error == ERROR_INVALID_PRINTER_NAME)
+                {
+                    return ApiResponse.Error(404, "PRINTER NOT FOUND: " + printerName);
+                }
+                return ApiResponse.Error(500, "ERROR SENDING DATA TO PRINTER" + reason);
+            }
+
+            return ApiResponse.Ok(new { printer = printerName, data = printData });
+        }
+
+        // "RAW Print 1.3", or "RAW Print 1.3 - <job>" when the caller names the job.
+        private static string DocumentName(string jobName)
+        {
+            if (jobName == null) return RawPrinterHelper.DefaultDocumentName;
+            // One line, without control characters, of a length the queue shows in full.
+            var clean = new string(jobName.Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+            if (clean.Length == 0) return RawPrinterHelper.DefaultDocumentName;
+            if (clean.Length > MAX_JOB_NAME_LENGTH) clean = clean.Substring(0, MAX_JOB_NAME_LENGTH);
+            return RawPrinterHelper.DefaultDocumentName + " - " + clean;
+        }
+
+        private static ApiResponse GetPrinters()
         {
             try
             {
-                string printer_name = "";
-                string print_data = "";
-
-                if (request.HttpMethod == "GET")
-                {
-                    foreach (string key in request.QueryString.Keys)
-                    {
-                        var values = request.QueryString.GetValues(key);
-                        foreach (string value in values)
-                        {
-                            if (key == "p" || key == "printer")
-                            {
-                                printer_name = value;
-                            }
-                            else if (key == "d" || key == "data")
-                            {
-                                print_data = value;
-                            }
-                        }
-                    }
-                }
-                if (request.HttpMethod == "POST")
-                {
-                    string json = new StreamReader(request.InputStream).ReadToEnd();
-                    dynamic body = JsonConvert.DeserializeObject(json);
-                    printer_name = (body.printer == null ? "" : (string)body.printer);
-                    print_data = (body.data == null ? "" : (string)body.data);
-                }
-
-                if (printer_name.Length > 0)
-                {
-                    if (print_data.Length == 0) throw new Exception("NO PRINT DATA PROVIDED");
-                    if (RawPrinterHelper.SendStringToPrinter(printer_name, print_data))
-                    {
-                        return JsonConvert.SerializeObject(new { printer = printer_name, data = print_data });
-                    }
-                    else
-                    {
-                        throw new Exception("ERROR SENDING DATA TO PRINTER");
-                    }
-                }
-
-                return GetPrinters();
+                var printers = RawPrinterHelper.GetPrinterNames()
+                    .Select(name => (object)new { Name = name })
+                    .ToList();
+                return ApiResponse.Ok(printers);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine(ex.ToString());
-                return JsonConvert.SerializeObject(new { error = ex.Message });
-            }
-        }
-
-        private static string GetPrinters()
-        {
-            try
-            {
-                var printers = new List<dynamic>();
-                var objScope = new ManagementScope(ManagementPath.DefaultPath); //For the local Access
-                objScope.Connect();
-
-                var selectQuery = new SelectQuery();
-                selectQuery.QueryString = "Select * from win32_Printer";
-                var MOS = new ManagementObjectSearcher(objScope, selectQuery);
-                var MOC = MOS.Get();
-                foreach (var mo in MOC)
-                {
-                    printers.Add(new { Name = mo["Name"].ToString() });
-                }
-
-                return JsonConvert.SerializeObject(printers);
-            }
-            catch (Exception ex)
-            {
-                return JsonConvert.SerializeObject(new { error = ex.Message });
+                return ApiResponse.Error(500, "ERROR LISTING PRINTERS: " + ex.Message);
             }
         }
     }

@@ -1,19 +1,42 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
+using Newtonsoft.Json;
 
 namespace RawPrint
 {
+    /// <summary>A JSON response: an HTTP status code and the serialized body.</summary>
+    public class ApiResponse
+    {
+        public int StatusCode { get; private set; }
+        public string Body { get; private set; }
+
+        public ApiResponse(int statusCode, object body)
+        {
+            StatusCode = statusCode;
+            Body = JsonConvert.SerializeObject(body);
+        }
+
+        public static ApiResponse Ok(object body)
+        {
+            return new ApiResponse(200, body);
+        }
+
+        /// <summary>Errors keep the { "error": "..." } shape that clients already read.</summary>
+        public static ApiResponse Error(int statusCode, string message)
+        {
+            return new ApiResponse(statusCode, new { error = message });
+        }
+    }
+
     public class WebServer
     {
         private readonly HttpListener _listener = new HttpListener();
-        private readonly Func<HttpListenerRequest, string> _responderMethod;
+        private readonly Func<HttpListenerRequest, ApiResponse> _responderMethod;
 
-        public WebServer(IReadOnlyCollection<string> prefixes, Func<HttpListenerRequest, string> method)
+        public WebServer(IReadOnlyCollection<string> prefixes, Func<HttpListenerRequest, ApiResponse> method)
         {
             if (!HttpListener.IsSupported)
             {
@@ -40,7 +63,7 @@ namespace RawPrint
             _listener.Start();
         }
 
-        public WebServer(Func<HttpListenerRequest, string> method, params string[] prefixes)
+        public WebServer(Func<HttpListenerRequest, ApiResponse> method, params string[] prefixes)
            : this(prefixes, method)
         {
         }
@@ -54,44 +77,77 @@ namespace RawPrint
                 {
                     while (_listener.IsListening)
                     {
-                        ThreadPool.QueueUserWorkItem(c =>
-                        {
-                            var ctx = c as HttpListenerContext;
-                            try
-                            {
-                                if (ctx == null)
-                                {
-                                    return;
-                                }
-
-                                if (ctx.Request.HttpMethod == "OPTIONS") return;
-
-                                var rstr = _responderMethod(ctx.Request);
-                                var buf = Encoding.UTF8.GetBytes(rstr);
-                                ctx.Response.AppendHeader("Access-Control-Allow-Origin", "*");
-                                ctx.Response.ContentLength64 = buf.Length;
-                                ctx.Response.OutputStream.Write(buf, 0, buf.Length);
-                            }
-                            catch
-                            {
-                                // ignored
-                            }
-                            finally
-                            {
-                                // always close the stream
-                                if (ctx != null)
-                                {
-                                    ctx.Response.OutputStream.Close();
-                                }
-                            }
-                        }, _listener.GetContext());
+                        ThreadPool.QueueUserWorkItem(c => Handle(c as HttpListenerContext), _listener.GetContext());
                     }
+                }
+                catch (Exception)
+                {
+                    // the listener was stopped
+                }
+            });
+        }
+
+        private void Handle(HttpListenerContext ctx)
+        {
+            if (ctx == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var response = ctx.Response;
+
+                // Any web page may call the service, so every response allows any origin.
+                response.AppendHeader("Access-Control-Allow-Origin", "*");
+
+                if (ctx.Request.HttpMethod == "OPTIONS")
+                {
+                    // CORS preflight, sent before a POST with a JSON Content-Type.
+                    var requestedHeaders = ctx.Request.Headers["Access-Control-Request-Headers"];
+                    response.AppendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+                    response.AppendHeader("Access-Control-Allow-Headers",
+                        string.IsNullOrEmpty(requestedHeaders) ? "Content-Type" : requestedHeaders);
+                    // Lets Chrome send requests from public sites to this local service (Private Network Access).
+                    response.AppendHeader("Access-Control-Allow-Private-Network", "true");
+                    response.AppendHeader("Access-Control-Max-Age", "7200");
+                    response.StatusCode = 204;
+                    return;
+                }
+
+                ApiResponse result;
+                try
+                {
+                    result = _responderMethod(ctx.Request);
                 }
                 catch (Exception ex)
                 {
-                    // ignored
+                    System.Diagnostics.Debug.WriteLine(ex.ToString());
+                    result = ApiResponse.Error(500, "INTERNAL ERROR: " + ex.Message);
                 }
-            });
+
+                var buf = Encoding.UTF8.GetBytes(result.Body);
+                response.StatusCode = result.StatusCode;
+                response.ContentType = "application/json; charset=utf-8";
+                response.ContentLength64 = buf.Length;
+                response.OutputStream.Write(buf, 0, buf.Length);
+            }
+            catch (Exception ex)
+            {
+                // the client went away before the response was written
+                System.Diagnostics.Debug.WriteLine(ex.ToString());
+            }
+            finally
+            {
+                try
+                {
+                    ctx.Response.Close();
+                }
+                catch (Exception)
+                {
+                    // already closed
+                }
+            }
         }
 
         public void Stop()

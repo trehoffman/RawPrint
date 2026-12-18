@@ -42,17 +42,91 @@ namespace RawPrint
         [DllImport("winspool.Drv", EntryPoint = "WritePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
         public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, Int32 dwCount, out Int32 dwWritten);
 
+        private const int PRINTER_ENUM_LOCAL = 0x00000002;
+        private const int PRINTER_ENUM_CONNECTIONS = 0x00000004;
+        private const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PRINTER_INFO_4
+        {
+            public IntPtr pPrinterName;
+            public IntPtr pServerName;
+            public int Attributes;
+        }
+
+        [DllImport("winspool.drv", EntryPoint = "EnumPrintersW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+        private static extern bool EnumPrinters(int flags, string name, int level, IntPtr pPrinterEnum, int cbBuf, out int pcbNeeded, out int pcReturned);
+
+        // GetPrinterNames()
+        // Returns the names of the printers installed on this computer and the printer
+        // connections of the account the service runs as. It asks the spooler for names only
+        // (level 4), which does not contact the printers or their drivers, unlike WMI's
+        // Win32_Printer. Throws Win32Exception if the spooler cannot be read.
+        public static List<string> GetPrinterNames()
+        {
+            const int flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+            int needed, returned;
+            int size = 0;
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                // The list can grow between the size query and the read, so retry a few times.
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    if (EnumPrinters(flags, null, 4, buffer, size, out needed, out returned))
+                    {
+                        var names = new List<string>(returned);
+                        int stride = Marshal.SizeOf(typeof(PRINTER_INFO_4));
+                        for (int i = 0; i < returned; i++)
+                        {
+                            var info = (PRINTER_INFO_4)Marshal.PtrToStructure(new IntPtr(buffer.ToInt64() + (long)i * stride), typeof(PRINTER_INFO_4));
+                            var name = Marshal.PtrToStringUni(info.pPrinterName);
+                            if (!string.IsNullOrEmpty(name)) names.Add(name);
+                        }
+                        return names;
+                    }
+
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != ERROR_INSUFFICIENT_BUFFER) throw new System.ComponentModel.Win32Exception(error);
+
+                    if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+                    size = needed;
+                    buffer = Marshal.AllocHGlobal(size);
+                }
+                throw new System.ComponentModel.Win32Exception(ERROR_INSUFFICIENT_BUFFER);
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            }
+        }
+
         // SendBytesToPrinter()
         // When the function is given a printer name and an unmanaged array
         // of bytes, the function sends those bytes to the print queue.
         // Returns true on success, false on failure.
+        // The name a job shows in the Windows print queue when the caller gives none.
+        // "RAW Print 1.3": the major and minor parts of AssemblyVersion in AssemblyInfo.cs.
+        public static readonly string DefaultDocumentName = "RAW Print " +
+            System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(2);
+
         public static bool SendBytesToPrinter(string szPrinterName, IntPtr pBytes, Int32 dwCount)
         {
-            Int32 dwError = 0, dwWritten = 0;
+            int win32Error;
+            return SendBytesToPrinter(szPrinterName, pBytes, dwCount, DefaultDocumentName, out win32Error);
+        }
+
+        // As above; on failure win32Error is the Windows error code of the step that failed
+        // (0 if Windows gave none). It is read right after that step, because the cleanup
+        // calls that follow can overwrite the last error.
+        public static bool SendBytesToPrinter(string szPrinterName, IntPtr pBytes, Int32 dwCount, string documentName, out int win32Error)
+        {
+            Int32 dwWritten = 0;
             IntPtr hPrinter = new IntPtr(0);
             DOCINFOA di = new DOCINFOA();
             bool bSuccess = false; // Assume failure unless you specifically succeed.
-            di.pDocName = "My C#.NET RAW Document";
+            win32Error = 0;
+            di.pDocName = string.IsNullOrEmpty(documentName) ? DefaultDocumentName : documentName;
             di.pDataType = "RAW";
 
             // Open the printer.
@@ -66,17 +140,25 @@ namespace RawPrint
                     {
                         // Write your bytes.
                         bSuccess = WritePrinter(hPrinter, pBytes, dwCount, out dwWritten);
+                        if (!bSuccess) win32Error = Marshal.GetLastWin32Error();
+                        else if (dwWritten != dwCount) bSuccess = false; // the spooler took only part of the job
                         EndPagePrinter(hPrinter);
+                    }
+                    else
+                    {
+                        win32Error = Marshal.GetLastWin32Error();
                     }
                     EndDocPrinter(hPrinter);
                 }
+                else
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                }
                 ClosePrinter(hPrinter);
             }
-            // If you did not succeed, GetLastError may give more information
-            // about why not.
-            if (bSuccess == false)
+            else
             {
-                dwError = Marshal.GetLastWin32Error();
+                win32Error = Marshal.GetLastWin32Error();
             }
             return bSuccess;
         }
@@ -110,22 +192,26 @@ namespace RawPrint
 
         public static bool SendStringToPrinter(string szPrinterName, string szString)
         {
-            IntPtr pBytes;
-            Int32 dwCount;
-            Boolean bSuccess = false;
+            int win32Error;
+            return SendStringToPrinter(szPrinterName, szString, DefaultDocumentName, out win32Error);
+        }
 
-            // How many characters are in the string?
-            // Fix from Nicholas Piasecki:
-            // dwCount = szString.Length;
-            dwCount = (szString.Length + 1) * Marshal.SystemMaxDBCSCharSize;
-
-            // Assume that the printer is expecting ANSI text, and then convert
-            // the string to ANSI text.
-            pBytes = Marshal.StringToCoTaskMemAnsi(szString);
-            // Send the converted ANSI string to the printer.
-            bSuccess = SendBytesToPrinter(szPrinterName, pBytes, dwCount);
-            Marshal.FreeCoTaskMem(pBytes);
-            return true;
+        public static bool SendStringToPrinter(string szPrinterName, string szString, string documentName, out int win32Error)
+        {
+            // Assume that the printer is expecting ANSI text (the system code page, as
+            // Marshal.StringToCoTaskMemAnsi used before), and send exactly the encoded bytes:
+            // no trailing null, and no reading past the end on double-byte code pages.
+            byte[] bytes = Encoding.Default.GetBytes(szString);
+            IntPtr pBytes = Marshal.AllocCoTaskMem(Math.Max(bytes.Length, 1));
+            try
+            {
+                Marshal.Copy(bytes, 0, pBytes, bytes.Length);
+                return SendBytesToPrinter(szPrinterName, pBytes, bytes.Length, documentName, out win32Error);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(pBytes);
+            }
         }
     }
 }
